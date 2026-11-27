@@ -1,0 +1,66 @@
+# ==============================================================================
+# KuaiRand-Pure 配置文件 (Day 1 前 2 小时快速跑通全链路 Debug 用)
+# 特点: 仅包含 7,583 个随机池候选视频，体量小，全链路几分钟内即可验证完成
+# ==============================================================================
+
+dataset_name: "pure"
+
+paths:
+  # 原始 KuaiRand-Pure 解压目录 (包含 data/log_*.csv 等文件)
+  raw_dir: "data/KuaiRand-Pure"
+  # DuckDB 转换后的 Parquet 缓存目录
+  parquet_dir: "data/parquet/pure"
+  # 预处理完成的特征、词表、Memmap 序列目录
+  processed_dir: "data/processed/pure"
+  # EDA 报告与实验指标输出目录
+  report_dir: "reports/pure"
+  checkpoint_dir: "checkpoints/pure"
+
+# 严格时间切分 (防未来信息穿越)
+# KuaiRand 日志跨度: 20220408 ~ 20220508 (其中 0422~0508 含随机曝光 is_rand=1)
+split:
+  train_start_date: 20220408
+  train_end_date: 20220430      # 23 天标准日志用于训练
+  val_start_date: 20220501
+  val_end_date: 20220503        # 3 天标准日志用于验证
+  test_start_date: 20220504
+  test_end_date: 20220508       # 5 天标准日志(有偏) + 5 天随机日志(无偏)
+
+features:
+  # 稀疏 ID 最小出现频次 (低于此值归入 <OOV>=1，模拟线上冷启动新视频)
+  min_freq: 3
+  # 连续特征分桶数 (仅在训练集拟合分位数边界)
+  num_dense_buckets: 32
+  # D2Q 时长去偏分桶数 (按视频总时长 duration_ms 分桶，计算同长度视频内的观看时长分位数)
+  d2q_duration_buckets: 20
+  # 构建并保存在 Memmap 中的最大用户历史行为序列长度
+  # Pure 数据集序列较短，设 200 即可；Day 2 在 1K 上可扩到 500~1000 做 Scaling 实验
+  max_seq_len: 200
+
+# Day 1 多目标神经网络训练配置 (适配 RTX 4080 16G + BF16)
+train:
+  seed: 42
+  model_name: "mmoe"            # 可选: "shared_bottom", "mmoe"
+  seq_len: 50                   # 当前模型截取的最近历史序列长度 (必须 <= features.max_seq_len)
+  batch_size: 4096
+  num_workers: 4
+  epochs: 5
+  lr: 1.5e-3
+  weight_decay: 1.0e-5
+  grad_clip: 5.0
+  use_bf16: true                # RTX 4080 Ada 架构原生支持 BF16，速度与精度俱佳
+  # 模型结构超参
+  embed_dim: 16
+  dcn_layers: 3
+  expert_dims: [256, 128]
+  num_experts: 6
+  tower_dims: [64]
+  dropout: 0.1
+  # 多目标损失权重: [long_view, is_like, is_hate, watch_time_reg]
+  # 注意: is_like 和 is_hate 正样本稀疏，适当控制权重避免主目标梯度被带偏
+  task_weights:
+    long_view: 1.0
+    is_like: 0.5
+    is_hate: 0.3
+    watch_time: 0.5
+  watch_time_target: "log_play_time"  # Day 1 基线用 "log_play_time"；Day 2 切换为 "d2q_quantile" 对比去偏效果

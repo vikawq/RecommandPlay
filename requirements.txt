@@ -1,0 +1,16 @@
+# 核心数据处理 (高速列存与 SQL 引擎，充分利用 128G 内存)
+duckdb>=1.1.0
+polars>=1.12.0
+pyarrow>=17.0.0
+numpy>=1.26.0
+scipy>=1.13.0
+
+# 机器学习与深度学习 (RTX 4080 建议搭配 CUDA 12.x 版 PyTorch)
+torch>=2.4.0
+lightgbm>=4.5.0
+scikit-learn>=1.5.0
+
+# 配置、日志与进度展示
+pyyaml>=6.0.2
+tqdm>=4.66.0
+rich>=13.9.0

@@ -1,0 +1,52 @@
+# ==============================================================================
+# KuaiRand-1K 主力实验配置 (适配 128G 内存 + RTX 4080 16G 显存)
+# 特点: 1,000 用户完整行为轨迹 (~1100万交互)，单用户序列可达数千条，
+#       最适合开展「长序列 Scaling + 时长去偏 + 曝光去偏 + 推理 KV-Cache 加速」实验
+# ==============================================================================
+
+dataset_name: "1k"
+
+paths:
+  raw_dir: "data/KuaiRand-1K"
+  parquet_dir: "data/parquet/1k"
+  processed_dir: "data/processed/1k"
+  report_dir: "reports/1k"
+  checkpoint_dir: "checkpoints/1k"
+
+split:
+  train_start_date: 20220408
+  train_end_date: 20220430      # 23 天标准日志 (is_rand=0)
+  val_start_date: 20220501
+  val_end_date: 20220503        # 3 天标准日志 (is_rand=0)
+  test_start_date: 20220504
+  test_end_date: 20220508       # 5 天标准日志 (有偏) + 5 天随机曝光日志 (无偏)
+
+features:
+  min_freq: 5                   # 1K 视频基数极大，设 5 过滤极度长尾 ID 以控制 Embedding 显存与过拟合
+  num_dense_buckets: 32
+  d2q_duration_buckets: 20
+  max_seq_len: 500              # 预处理保留 500 条历史，支持 Day 2 做 L=20/50/100/300/500 Scaling 实验
+
+train:
+  seed: 42
+  model_name: "mmoe"            # Day 1 跑 "shared_bottom" 和 "mmoe"；Day 2 扩展 "ple" / "hstu_ple"
+  seq_len: 100                  # Day 1 默认 100；Day 2 扫描 [20, 50, 100, 300, 500]
+  batch_size: 4096              # RTX 4080 16G 在 BF16 下跑 4096 很轻松，吞吐拉满
+  num_workers: 8                # 128G 内存机器可以开 8 个 worker 预取
+  epochs: 3                     # 推荐场景极易 One-Epoch Overfitting，2~3 epoch 通常已达最佳 GAUC
+  lr: 1.5e-3
+  weight_decay: 1.0e-5
+  grad_clip: 5.0
+  use_bf16: true
+  embed_dim: 16
+  dcn_layers: 3
+  expert_dims: [256, 128]
+  num_experts: 6
+  tower_dims: [64]
+  dropout: 0.1
+  task_weights:
+    long_view: 1.0
+    is_like: 0.5
+    is_hate: 0.3
+    watch_time: 0.5
+  watch_time_target: "log_play_time"  # Day 2 可改为 "d2q_quantile" 或 "play_ratio" 进行时长去偏对比
