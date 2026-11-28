@@ -189,9 +189,15 @@ def main() -> None:
         run_step([py, "scripts/02_eda.py", "--config", cfg_path.as_posix()])
         run_step([py, "scripts/03_preprocess_and_split.py", "--config", cfg_path.as_posix()])
         run_step([py, "scripts/04_train_lgbm_baseline.py", "--config", cfg_path.as_posix(), "--num_boost_round", "30"])
-        run_step([py, "scripts/05_train_mtl_nn.py", "--config", cfg_path.as_posix(), "--model", "mmoe"])
+        run_step([py, "scripts/05_train_mtl_nn.py", "--config", cfg_path.as_posix(), "--model", "mmoe", "--seq_encoder", "din", "--epochs", "1"])
+        run_step([
+            py, "scripts/05_train_mtl_nn.py", "--config", cfg_path.as_posix(),
+            "--model", "ple", "--seq_encoder", "hstu", "--watch_time_target", "d2q_quantile",
+            "--video_id_dropout", "0.15", "--debias_mode", "ips", "--epochs", "1",
+        ])
+        run_step([py, "scripts/06_summarize_experiments.py", "--config", cfg_path.as_posix()])
 
-        print("\n✅ 全链路冒烟测试通过！项目代码与环境均无报错，可以放心在真实 KuaiRand 数据上运行。")
+        print("\n✅ 全链路冒烟测试通过 (含 Day 1 + Day 2 PLE/DIN/HSTU/D2Q/IPS)！")
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
 

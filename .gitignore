@@ -4,6 +4,6 @@ Desktop.ini
 .idea/
 .vscode/
 *.swp
-data/
+/data/
 __pycache__/
 *.py[cod]

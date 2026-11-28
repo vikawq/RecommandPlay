@@ -80,4 +80,25 @@ python scripts/05_train_mtl_nn.py --config configs/1k.yaml --model mmoe
 跑完上述 5 步后，你将在 `reports/1k/` 中得到：
 1. `eda_report.md`：记住核心业务数字（正样本率、时长偏差、`tab` 分布、`is_rand=0` vs `1` 曝光偏差、用户序列分位数）。
 2. `lgbm_baseline_metrics.json`：树模型在 Standard Test（有偏）和 Random Test（无偏）上的双分布 GAUC。
-3. `nn_shared_bottom_metrics.json` 与 `nn_mmoe_metrics.json`：多目标精排基线结果，包含 4 个目标的 GAUC / PCOC / XAUC 与分群 Slice 分析。
+3. `nn_shared_bottom_*_metrics.json` 与 `nn_mmoe_*_metrics.json`：多目标精排基线结果。
+
+---
+
+## 第二阶段（Day 2）核心升级与一键消融
+
+针对 Day 1 在 `KuaiRand-1K` 暴露的真实业务痛点（77.1% 冷启率、One-Epoch Overfitting、8% 零时长图文卡片、多目标跷跷板、曝光偏差），Day 2 新增：
+* **序列建模升级**（`src/models/sequence_encoders.py`）：`mean_pool` → `din`（Target Attention）→ `hstu`（Causal Transformer + Target Cross-Attention，内置 Day 3 KV-Cache 共享解耦接口）；
+* **多目标解耦升级**（`src/models/mtl_models.py`）：`shared_bottom` / `mmoe` → `ple`（多层 CGC 任务独有/共享 Expert 解耦）；
+* **抗冷启与去偏增强**（`src/data/dataset.py` & `scripts/05_train_mtl_nn.py`）：`video_id_dropout`、Sparse/Dense 分离优化器、Epoch 内高频验证（`eval_every_fraction=0.25`）、`duration<=0` 掩码隔离、`d2q_quantile` 时长去偏、IPS / PopDrop 曝光去偏；
+* **自动消融汇总**（`scripts/06_summarize_experiments.py`）：一键生成 `reports/1k/ablation_summary.md`。
+
+```bash
+# 分组或全量运行 Day 2 消融实验 (支持: mtl_d2q / seq / scaling / debias / all)
+bash scripts/run_day2_ablations.sh mtl_d2q configs/1k.yaml
+bash scripts/run_day2_ablations.sh seq     configs/1k.yaml
+bash scripts/run_day2_ablations.sh scaling configs/1k.yaml
+bash scripts/run_day2_ablations.sh debias  configs/1k.yaml
+
+# 汇总全部实验指标为 Markdown 总表
+python scripts/06_summarize_experiments.py --config configs/1k.yaml
+```

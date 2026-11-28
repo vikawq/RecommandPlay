@@ -1,8 +1,9 @@
 """
 精排模型核心积木 (Layers):
-  - FeatureEmbedding: 稀疏特征 + 连续分桶 Embedding，且保证候选视频与历史序列共享同一套 ID Embedding 空间
-  - ActionAwareMeanPoolEncoder: Day 1 序列基线 (融合 video + author + tag + action + dur_bkt + time_delta)
-    -> Day 2 可直接在这里平替扩展为 DIN (Target Attention) 与 Causal Transformer / HSTU + KV-Cache！
+  - FeatureEmbedding:
+      * 稀疏特征 + 连续分桶 Embedding，候选视频与历史序列共享同一套 ID Embedding 空间；
+      * Day 2 新增 `embed_target_item()` 专门生成 Target Attention / Cross-Attention 所需 Query；
+      * Day 2 新增显式 `is_valid_duration` 特征拼接，帮助模型区分 8% 图文/直播卡片与普通视频。
   - DCNv2CrossNet: 字节/工业界精排标配的显式高阶特征交叉层
   - MLP: 标准 LayerNorm + SiLU + Dropout 前馈网络
 """
@@ -73,13 +74,15 @@ class FeatureEmbedding(nn.Module):
     - 对所有 sparse_cols 与 dense_bkt_cols 建立 Embedding 表；
     - 对历史序列中的 video_id / author_id / primary_tag / duration_sec_bkt **严格共享**
       对应的主 Embedding 表，避免冷启动割裂并大幅减少显存占用！
-    - 额外为序列独有的 `action_token` 与 `time_delta_bucket` 建立独立 Embedding 表。
+    - 为 DIN / HSTU Cross-Attention 提供 `embed_target_item()` 投影，将候选视频的
+      (video_id + author_id + primary_tag + duration_sec_bkt) 映射到与历史序列 Token 完全对齐的空间。
     """
 
-    def __init__(self, meta: dict[str, Any], embed_dim: int = 16) -> None:
+    def __init__(self, meta: dict[str, Any], embed_dim: int = 16, seq_token_dim: int = 64) -> None:
         super().__init__()
         self.meta = meta
         self.embed_dim = embed_dim
+        self.seq_token_dim = seq_token_dim
         self.sparse_cols: list[str] = meta["sparse_cols"]
         self.dense_bkt_cols: list[str] = meta["dense_bkt_cols"]
         self.num_dense_norm = len(meta["dense_norm_cols"])
@@ -104,23 +107,32 @@ class FeatureEmbedding(nn.Module):
 
         # 将单个历史事件 (video + author + tag + dur + action + time_delta) 投影为统一 Token 向量
         self.seq_token_proj = nn.Sequential(
-            nn.Linear(embed_dim * 6, embed_dim * 2),
-            nn.LayerNorm(embed_dim * 2),
+            nn.Linear(embed_dim * 6, seq_token_dim),
+            nn.LayerNorm(seq_token_dim),
             nn.SiLU(),
         )
-        self.seq_token_dim = embed_dim * 2
 
-        # 输出总维度 = 所有稀疏特征 + 所有连续分桶特征 + 原始标准化连续特征 + 序列聚合向量
+        # 【Day 2 新增】候选视频 Query 投影 (对齐到 seq_token_dim 空间，供 DIN / HSTU Cross-Attention 使用)
+        # 即使 video_id 是冷启 <OOV>，author_id + primary_tag + duration_sec_bkt 依然提供强检索语义！
+        self.target_item_proj = nn.Sequential(
+            nn.Linear(embed_dim * 4, seq_token_dim),
+            nn.LayerNorm(seq_token_dim),
+            nn.SiLU(),
+        )
+
+        # 输出总维度 = 所有稀疏特征 + 所有连续分桶特征 + 原始标准化连续特征 + is_valid_duration(1维)
         self.flat_static_dim = (
             len(self.sparse_cols) * embed_dim
             + len(self.dense_bkt_cols) * embed_dim
             + self.num_dense_norm
+            + 1
         )
 
-        # 记录目标视频关键列索引，供 Day 2 Target Attention (DIN / Cross-Attention) 快速提取 Query
+        # 记录目标视频关键列索引，供 embed_target_item 快速抽取
         self.target_video_col_idx = self.sparse_cols.index("video_id")
         self.target_author_col_idx = self.sparse_cols.index("author_id")
         self.target_tag_col_idx = self.sparse_cols.index("primary_tag")
+        self.target_dur_bkt_idx = self.dense_bkt_cols.index("duration_sec_bkt")
 
         self._init_weights()
 
@@ -140,6 +152,7 @@ class FeatureEmbedding(nn.Module):
         sparse_x: torch.Tensor,
         dense_norm_x: torch.Tensor,
         dense_bkt_x: torch.Tensor,
+        is_valid_duration: torch.Tensor,
     ) -> torch.Tensor:
         """编码静态与上下文特征，输出 [B, flat_static_dim]。"""
         emb_list = [self.sparse_embs[col](sparse_x[:, i]) for i, col in enumerate(self.sparse_cols)]
@@ -147,13 +160,23 @@ class FeatureEmbedding(nn.Module):
             self.dense_bkt_embs[col](dense_bkt_x[:, i]) for i, col in enumerate(self.dense_bkt_cols)
         )
         emb_list.append(dense_norm_x)
+        emb_list.append(is_valid_duration.unsqueeze(-1).to(dense_norm_x.dtype))
         return torch.cat(emb_list, dim=-1)
 
+    def embed_target_item(
+        self,
+        sparse_x: torch.Tensor,
+        dense_bkt_x: torch.Tensor,
+    ) -> torch.Tensor:
+        """提取当前候选视频的语义 Query [B, seq_token_dim]，供 DIN / HSTU Cross-Attention 检索历史。"""
+        e_vid = self.sparse_embs["video_id"](sparse_x[:, self.target_video_col_idx])
+        e_auth = self.sparse_embs["author_id"](sparse_x[:, self.target_author_col_idx])
+        e_tag = self.sparse_embs["primary_tag"](sparse_x[:, self.target_tag_col_idx])
+        e_dur = self.dense_bkt_embs["duration_sec_bkt"](dense_bkt_x[:, self.target_dur_bkt_idx])
+        return self.target_item_proj(torch.cat([e_vid, e_auth, e_tag, e_dur], dim=-1))
+
     def embed_sequence_tokens(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
-        """
-        将用户历史行为序列编码为 Action-Aware Token 序列: [B, L, seq_token_dim]。
-        每个历史节点同时包含: (看什么视频, 哪个作者, 什么标签, 多长视频, 做了什么动作, 距今多久)。
-        """
+        """将用户历史行为序列编码为 Action-Aware Token 序列: [B, L, seq_token_dim]。"""
         e_vid = self.sparse_embs["video_id"](batch["seq_video"])
         e_auth = self.sparse_embs["author_id"](batch["seq_author"])
         e_tag = self.sparse_embs["primary_tag"](batch["seq_tag"])
@@ -163,21 +186,3 @@ class FeatureEmbedding(nn.Module):
 
         raw_tok = torch.cat([e_vid, e_auth, e_tag, e_dur, e_act, e_td], dim=-1)
         return self.seq_token_proj(raw_tok)
-
-
-class ActionAwareMeanPoolEncoder(nn.Module):
-    """
-    Day 1 序列编码基线: Masked Mean Pooling。
-    (Day 2 将在此基础上新增 DIN Target Attention 与 Causal Transformer / HSTU Encoder 进行严格消融对比！)
-    """
-
-    def __init__(self, token_dim: int) -> None:
-        super().__init__()
-        self.out_dim = token_dim
-
-    def forward(self, seq_tokens: torch.Tensor, seq_mask: torch.Tensor) -> torch.Tensor:
-        # seq_tokens: [B, L, D], seq_mask: [B, L] (bool)
-        mask_f = seq_mask.unsqueeze(-1).to(seq_tokens.dtype)
-        summed = (seq_tokens * mask_f).sum(dim=1)
-        denom = mask_f.sum(dim=1).clamp(min=1.0)
-        return summed / denom

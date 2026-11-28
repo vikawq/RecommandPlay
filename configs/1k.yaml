@@ -1,7 +1,7 @@
 # ==============================================================================
 # KuaiRand-1K 主力实验配置 (适配 128G 内存 + RTX 4080 16G 显存)
-# 特点: 1,000 用户完整行为轨迹 (~1100万交互)，单用户序列可达数千条，
-#       最适合开展「长序列 Scaling + 时长去偏 + 曝光去偏 + 推理 KV-Cache 加速」实验
+# 特点: 1,000 用户完整行为轨迹 (~1171万交互)，单用户序列 P50=8327 条，
+#       最适合开展「长序列 Scaling + PLE 多目标解耦 + D2Q 时长去偏 + 曝光去偏 + KV-Cache 加速」
 # ==============================================================================
 
 dataset_name: "1k"
@@ -22,22 +22,47 @@ split:
   test_end_date: 20220508       # 5 天标准日志 (有偏) + 5 天随机曝光日志 (无偏)
 
 features:
-  min_freq: 5                   # 1K 视频基数极大，设 5 过滤极度长尾 ID 以控制 Embedding 显存与过拟合
+  min_freq: 5
   num_dense_buckets: 32
   d2q_duration_buckets: 20
-  max_seq_len: 500              # 预处理保留 500 条历史，支持 Day 2 做 L=20/50/100/300/500 Scaling 实验
+  max_seq_len: 500
 
 train:
   seed: 42
-  model_name: "mmoe"            # Day 1 跑 "shared_bottom" 和 "mmoe"；Day 2 扩展 "ple" / "hstu_ple"
-  seq_len: 100                  # Day 1 默认 100；Day 2 扫描 [20, 50, 100, 300, 500]
-  batch_size: 4096              # RTX 4080 16G 在 BF16 下跑 4096 很轻松，吞吐拉满
-  num_workers: 8                # 128G 内存机器可以开 8 个 worker 预取
-  epochs: 3                     # 推荐场景极易 One-Epoch Overfitting，2~3 epoch 通常已达最佳 GAUC
+  # 底座架构: shared_bottom / mmoe / ple
+  model_name: "ple"
+  # 序列编码器: mean_pool / din / hstu
+  seq_encoder: "din"
+  seq_len: 100
+  seq_token_dim: 64
+  # HSTU Causal Transformer 超参 (seq_encoder="hstu" 时生效)
+  hstu_layers: 2
+  hstu_heads: 4
+  hstu_max_pos: 1024
+  # PLE 多层 CGC 超参 (model_name="ple" 时生效)
+  ple_levels: 2
+  ple_specific_experts: 2
+  ple_shared_experts: 2
+
+  # 训练与防 One-Epoch Overfitting 策略 (基于 Day 1 1K 实测结论)
+  batch_size: 4096
+  num_workers: 8
+  epochs: 2                     # 1K 在 Epoch 1.0 附近达峰，跑 2 轮 + 高频验证即可精准锁峰
+  eval_every_fraction: 0.25     # 每 0.25 Epoch 验证一次 (精准捕捉单轮过拟合前最佳点)
   lr: 1.5e-3
+  sparse_lr: 1.0e-3             # Sparse ID 用略低学习率 + 更强 WD，抑制死记硬背
   weight_decay: 1.0e-5
+  sparse_weight_decay: 1.0e-4
   grad_clip: 5.0
-  use_bf16: true
+  use_bf16: true                # RTX 4080 原生 BF16；V100 会自动降级 FP16 + GradScaler
+
+  # Day 2 业务针对性增强 (抗冷启 + 图文卡片隔离 + 曝光去偏)
+  video_id_dropout: 0.15        # 15% 概率置 <OOV>，拯救 77.1% 冷启新视频
+  mask_zero_duration: true      # 屏蔽 8.01% duration<=0 图文/直播卡片对 watch_time Loss 的污染
+  debias_mode: "none"           # 可选: "none" / "ips" / "pop_drop"
+  ips_gamma: 0.25
+
+  # 通用网络维度
   embed_dim: 16
   dcn_layers: 3
   expert_dims: [256, 128]
@@ -49,4 +74,4 @@ train:
     is_like: 0.5
     is_hate: 0.3
     watch_time: 0.5
-  watch_time_target: "log_play_time"  # Day 2 可改为 "d2q_quantile" 或 "play_ratio" 进行时长去偏对比
+  watch_time_target: "d2q_quantile"   # log_play_time / play_ratio / d2q_quantile
