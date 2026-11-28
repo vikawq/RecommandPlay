@@ -420,7 +420,7 @@ def extract_split_polars(
     WHERE l.date BETWEEN {start_date} AND {end_date}
     ORDER BY l.date, l.time_ms
     """
-    return con.execute(sql).pl()
+    return con.sql(sql).pl()
 
 
 def fit_sparse_vocabs(train_df: pl.DataFrame, min_freq: int) -> dict[str, dict[str, int]]:
