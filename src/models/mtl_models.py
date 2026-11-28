@@ -1,15 +1,11 @@
 """
-多目标精排模型库 (Day 1 + Day 2 完整演进体系):
-  1. SharedBottomMTL (V0 基线): 共享 DCNv2 + MLP 底座 + 4 个独立任务塔
-  2. MMoEMTL         (V1 基线): 全部 Expert 共享，每任务独立 Gate
-  3. PLEMTL          (V2 Day 2 核心升级): Progressive Layered Extraction (RecSys 2020)
-     - 显式分离「任务独有 Expert (Task-Specific)」与「共享 Expert (Shared)」；
-     - 支持多层渐进抽取 (CGC Block)，彻底缓解 Day 1 观察到的多目标跷跷板与极稀疏任务塌缩！
-
-同时，序列编码器与多目标底座**完全解耦**，可通过 `seq_encoder` 自由正交组合:
-  - `mean_pool` (Day 1 基线)
-  - `din`       (Target Attention 局部兴趣激活)
-  - `hstu`      (Causal Transformer + Target Cross-Attention，支持 Day 3 KV-Cache 共享推理)
+多目标精排模型库 (Plan A 完整突破版):
+  - 多目标底座: SharedBottomMTL / MMoEMTL / PLEMTL
+  - 短期序列编码器: mean_pool / din / hstu
+  - 【Plan A 新增】SIM 长期跨万条历史 ESU (Target Attention over Top-32 same-tag history)
+  - 【Plan A 新增】PEPNet (快手 KDD 2023):
+      * EPNet: 用 tab + user_active_degree + hour_bucket 对输入表征做逐通道门控调制，解决多场景割裂；
+      * PPNet: 用 tab + user_active_degree + user_id(sg) + author_id(sg) 对每个任务塔做个性化门控调制！
 """
 from __future__ import annotations
 
@@ -18,29 +14,49 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from src.models.layers import DCNv2CrossNet, FeatureEmbedding, MLP
-from src.models.sequence_encoders import build_sequence_encoder
+from src.models.layers import DCNv2CrossNet, FeatureEmbedding, GateNU, MLP
+from src.models.sequence_encoders import DINTargetAttentionEncoder, build_sequence_encoder
 
 TASK_NAMES = ("long_view", "is_like", "is_hate", "watch_time")
 
 
 class BaseMTLModel(nn.Module):
-    """多目标精排基类，封装共享特征嵌入、可插拔序列编码器与 DCNv2 显式交互。"""
+    """多目标精排基类: 集成特征嵌入 + 短期序列 + SIM 长期 ESU + EPNet 场景门控 + DCNv2。"""
 
     def __init__(self, meta: dict[str, Any], train_cfg: dict[str, Any]) -> None:
         super().__init__()
         embed_dim = int(train_cfg.get("embed_dim", 16))
         seq_token_dim = int(train_cfg.get("seq_token_dim", 64))
         dcn_layers = int(train_cfg.get("dcn_layers", 3))
-        seq_encoder_name = str(train_cfg.get("seq_encoder", "mean_pool"))
+        dropout = float(train_cfg.get("dropout", 0.1))
+        seq_encoder_name = str(train_cfg.get("seq_encoder", "din"))
+
+        self.use_sim = bool(train_cfg.get("use_sim", False))
+        self.use_pepnet = bool(train_cfg.get("use_pepnet", False))
 
         self.feature_emb = FeatureEmbedding(meta, embed_dim=embed_dim, seq_token_dim=seq_token_dim)
         self.seq_encoder = build_sequence_encoder(seq_encoder_name, seq_token_dim, train_cfg)
 
-        self.input_dim = self.feature_emb.flat_static_dim + self.seq_encoder.out_dim
+        total_in = self.feature_emb.flat_static_dim + self.seq_encoder.out_dim
+
+        # 【Plan A 新增】SIM 长期同 Tag 历史兴趣抽取单元 (ESU: Target Attention)
+        if self.use_sim:
+            self.sim_esu = DINTargetAttentionEncoder(seq_token_dim, hidden_dim=max(64, seq_token_dim * 2), dropout=dropout)
+            total_in += self.sim_esu.out_dim
+        else:
+            self.sim_esu = None
+
+        self.input_dim = total_in
+
+        # 【Plan A 新增】PEPNet - EPNet: 用场景先验对底层拼接特征做逐通道门控调制
+        if self.use_pepnet:
+            self.ep_gate = GateNU(self.feature_emb.ep_prior_dim, self.input_dim, hidden_dim=64)
+        else:
+            self.ep_gate = None
+
         self.cross_net = DCNv2CrossNet(self.input_dim, num_layers=dcn_layers, low_rank=64)
 
-    def encode_features(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
+    def encode_features(self, batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor | None]:
         static_vec = self.feature_emb.embed_static(
             batch["sparse_x"],
             batch["dense_norm_x"],
@@ -50,15 +66,23 @@ class BaseMTLModel(nn.Module):
         seq_tokens = self.feature_emb.embed_sequence_tokens(batch)
         target_query = self.feature_emb.embed_target_item(batch["sparse_x"], batch["dense_bkt_x"])
         seq_vec = self.seq_encoder(seq_tokens, batch["seq_mask"], target_query)
-        x = torch.cat([static_vec, seq_vec], dim=-1)
-        return self.cross_net(x)
+
+        feats = [static_vec, seq_vec]
+        if self.use_sim and self.sim_esu is not None and "sim_video" in batch:
+            sim_tokens = self.feature_emb.embed_sim_sequence_tokens(batch)
+            sim_vec = self.sim_esu(sim_tokens, batch["sim_mask"], target_query)
+            feats.append(sim_vec)
+
+        x = torch.cat(feats, dim=-1)
+
+        pp_prior: torch.Tensor | None = None
+        if self.use_pepnet and self.ep_gate is not None:
+            ep_prior, pp_prior = self.feature_emb.embed_pepnet_priors(batch["sparse_x"])
+            x = x * self.ep_gate(ep_prior)
+
+        return self.cross_net(x), pp_prior
 
     def split_sparse_dense_params(self) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
-        """
-        【Day 2 抗 One-Epoch 过拟合工程技巧】
-        将高基数 Sparse ID Embedding 参数与 Dense 网络参数分离，
-        以便在优化器中对 Sparse 与 Dense 分别设置学习率和 Weight Decay！
-        """
         sparse_params: list[nn.Parameter] = []
         dense_params: list[nn.Parameter] = []
         for name, param in self.named_parameters():
@@ -71,6 +95,28 @@ class BaseMTLModel(nn.Module):
         return sparse_params, dense_params
 
 
+class PPNetTaskTower(nn.Module):
+    """支持可选 PPNet 门控调制的任务输出塔。"""
+
+    def __init__(
+        self,
+        in_dim: int,
+        tower_dims: list[int],
+        dropout: float = 0.1,
+        pp_prior_dim: int = 0,
+    ) -> None:
+        super().__init__()
+        self.mlp = MLP(in_dim, tower_dims, dropout=dropout)
+        self.pp_gate = GateNU(pp_prior_dim, tower_dims[-1], hidden_dim=64) if pp_prior_dim > 0 else None
+        self.head = nn.Linear(tower_dims[-1], 1)
+
+    def forward(self, h: torch.Tensor, pp_prior: torch.Tensor | None = None) -> torch.Tensor:
+        out = self.mlp(h)
+        if self.pp_gate is not None and pp_prior is not None:
+            out = out * self.pp_gate(pp_prior)
+        return self.head(out).squeeze(-1)
+
+
 class SharedBottomMTL(BaseMTLModel):
     """V0 基线: Shared-Bottom 多目标网络。"""
 
@@ -79,23 +125,18 @@ class SharedBottomMTL(BaseMTLModel):
         expert_dims = list(train_cfg.get("expert_dims", [256, 128]))
         tower_dims = list(train_cfg.get("tower_dims", [64]))
         dropout = float(train_cfg.get("dropout", 0.1))
+        pp_dim = self.feature_emb.pp_prior_dim if self.use_pepnet else 0
 
         self.shared_trunk = MLP(self.input_dim, expert_dims, dropout=dropout)
         trunk_dim = self.shared_trunk.out_dim
-
         self.towers = nn.ModuleDict(
-            {
-                task: nn.Sequential(
-                    MLP(trunk_dim, tower_dims, dropout=dropout),
-                    nn.Linear(tower_dims[-1], 1),
-                )
-                for task in TASK_NAMES
-            }
+            {task: PPNetTaskTower(trunk_dim, tower_dims, dropout, pp_dim) for task in TASK_NAMES}
         )
 
     def forward(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        h = self.shared_trunk(self.encode_features(batch))
-        return {task: self.towers[task](h).squeeze(-1) for task in TASK_NAMES}
+        x, pp_prior = self.encode_features(batch)
+        h = self.shared_trunk(x)
+        return {task: self.towers[task](h, pp_prior) for task in TASK_NAMES}
 
 
 class MMoEMTL(BaseMTLModel):
@@ -107,45 +148,32 @@ class MMoEMTL(BaseMTLModel):
         expert_dims = list(train_cfg.get("expert_dims", [256, 128]))
         tower_dims = list(train_cfg.get("tower_dims", [64]))
         dropout = float(train_cfg.get("dropout", 0.1))
+        pp_dim = self.feature_emb.pp_prior_dim if self.use_pepnet else 0
 
         self.experts = nn.ModuleList(
             [MLP(self.input_dim, expert_dims, dropout=dropout) for _ in range(num_experts)]
         )
         expert_out_dim = expert_dims[-1]
-
         self.gates = nn.ModuleDict(
             {task: nn.Linear(self.input_dim, num_experts) for task in TASK_NAMES}
         )
         self.towers = nn.ModuleDict(
-            {
-                task: nn.Sequential(
-                    MLP(expert_out_dim, tower_dims, dropout=dropout),
-                    nn.Linear(tower_dims[-1], 1),
-                )
-                for task in TASK_NAMES
-            }
+            {task: PPNetTaskTower(expert_out_dim, tower_dims, dropout, pp_dim) for task in TASK_NAMES}
         )
 
     def forward(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        x = self.encode_features(batch)
-        expert_outs = torch.stack([exp(x) for exp in self.experts], dim=1)  # [B, E, D_exp]
-
+        x, pp_prior = self.encode_features(batch)
+        expert_outs = torch.stack([exp(x) for exp in self.experts], dim=1)
         outputs: dict[str, torch.Tensor] = {}
         for task in TASK_NAMES:
             gate_w = torch.softmax(self.gates[task](x), dim=-1).unsqueeze(-1)
             task_h = (expert_outs * gate_w).sum(dim=1)
-            outputs[task] = self.towers[task](task_h).squeeze(-1)
+            outputs[task] = self.towers[task](task_h, pp_prior)
         return outputs
 
 
 class CGCLayer(nn.Module):
-    """
-    PLE 的核心单元: Customized Gate Control (CGC) 层。
-    - 每个任务拥有 `n_specific` 个专属 Expert，只接收本任务的梯度更新；
-    - 所有任务共享 `n_shared` 个共享 Expert，学习跨任务通用表征；
-    - 任务 t 的 Gate 仅在 [本任务专属 Experts + 共享 Experts] 之间加权融合，
-      物理阻断任务 A 的梯度去破坏任务 B 的专属表征！
-    """
+    """PLE 的核心单元: Customized Gate Control (CGC) 层。"""
 
     def __init__(
         self,
@@ -160,23 +188,18 @@ class CGCLayer(nn.Module):
         self.is_last = is_last
         self.out_dim = expert_dims[-1]
 
-        # 每个任务各自拥有 n_specific 个专属 Expert
         self.task_experts = nn.ModuleDict(
             {
                 task: nn.ModuleList([MLP(in_dim, expert_dims, dropout=dropout) for _ in range(n_specific)])
                 for task in TASK_NAMES
             }
         )
-        # 共享 Expert 池
         self.shared_experts = nn.ModuleList(
             [MLP(in_dim, expert_dims, dropout=dropout) for _ in range(n_shared)]
         )
-
-        # 每个任务的 Gate: 维度 = n_specific + n_shared
         self.task_gates = nn.ModuleDict(
             {task: nn.Linear(in_dim, n_specific + n_shared) for task in TASK_NAMES}
         )
-        # 如果不是最后一层 CGC，还需要为 Shared 分支构建 Gate (聚合所有任务的 Expert + Shared Experts)
         if not is_last:
             total_experts = len(TASK_NAMES) * n_specific + n_shared
             self.shared_gate = nn.Linear(in_dim, total_experts)
@@ -186,9 +209,7 @@ class CGCLayer(nn.Module):
         task_inputs: dict[str, torch.Tensor],
         shared_input: torch.Tensor,
     ) -> tuple[dict[str, torch.Tensor], torch.Tensor | None]:
-        # 计算共享 Expert 输出: list of [B, D_out]
         shared_outs = [exp(shared_input) for exp in self.shared_experts]
-
         all_specific_outs: list[torch.Tensor] = []
         next_task_outs: dict[str, torch.Tensor] = {}
 
@@ -196,16 +217,13 @@ class CGCLayer(nn.Module):
             x_t = task_inputs[task]
             spec_outs = [exp(x_t) for exp in self.task_experts[task]]
             all_specific_outs.extend(spec_outs)
-
-            # 任务 t 只看 [自身专属 Experts + 共享 Experts]
-            cand = torch.stack(spec_outs + shared_outs, dim=1)  # [B, n_spec + n_shared, D_out]
+            cand = torch.stack(spec_outs + shared_outs, dim=1)
             gate_w = torch.softmax(self.task_gates[task](x_t), dim=-1).unsqueeze(-1)
             next_task_outs[task] = (cand * gate_w).sum(dim=1)
 
         if self.is_last:
             return next_task_outs, None
 
-        # 中间层的 Shared 节点融合全部 Experts，为下一层提供跨任务抽象
         all_cand = torch.stack(all_specific_outs + shared_outs, dim=1)
         s_gate_w = torch.softmax(self.shared_gate(shared_input), dim=-1).unsqueeze(-1)
         next_shared = (all_cand * s_gate_w).sum(dim=1)
@@ -213,10 +231,7 @@ class CGCLayer(nn.Module):
 
 
 class PLEMTL(BaseMTLModel):
-    """
-    V2 核心多目标架构: PLE (Progressive Layered Extraction, RecSys 2020)。
-    通过多层 CGC 渐进式解耦任务共享表征与任务独有表征，专门解决短视频多目标跷跷板效应。
-    """
+    """V2 核心多目标架构: PLE (RecSys 2020) + 可选 SIM + PEPNet (EPNet/PPNet)。"""
 
     def __init__(self, meta: dict[str, Any], train_cfg: dict[str, Any]) -> None:
         super().__init__(meta, train_cfg)
@@ -226,12 +241,12 @@ class PLEMTL(BaseMTLModel):
         expert_dims = list(train_cfg.get("expert_dims", [256, 128]))
         tower_dims = list(train_cfg.get("tower_dims", [64]))
         dropout = float(train_cfg.get("dropout", 0.1))
+        pp_dim = self.feature_emb.pp_prior_dim if self.use_pepnet else 0
 
         self.cgc_layers = nn.ModuleList()
         in_d = self.input_dim
         for lvl in range(num_levels):
             is_last = lvl == num_levels - 1
-            # 第一层维度从 input_dim -> expert_dims[-1]，后续层保持 expert_dims[-1]
             lvl_dims = expert_dims if lvl == 0 else [expert_dims[-1]]
             layer = CGCLayer(
                 in_dim=in_d,
@@ -245,17 +260,11 @@ class PLEMTL(BaseMTLModel):
             in_d = layer.out_dim
 
         self.towers = nn.ModuleDict(
-            {
-                task: nn.Sequential(
-                    MLP(in_d, tower_dims, dropout=dropout),
-                    nn.Linear(tower_dims[-1], 1),
-                )
-                for task in TASK_NAMES
-            }
+            {task: PPNetTaskTower(in_d, tower_dims, dropout, pp_dim) for task in TASK_NAMES}
         )
 
     def forward(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        x = self.encode_features(batch)
+        x, pp_prior = self.encode_features(batch)
         task_h = {task: x for task in TASK_NAMES}
         shared_h: torch.Tensor | None = x
 
@@ -263,11 +272,10 @@ class PLEMTL(BaseMTLModel):
             assert shared_h is not None
             task_h, shared_h = layer(task_h, shared_h)
 
-        return {task: self.towers[task](task_h[task]).squeeze(-1) for task in TASK_NAMES}
+        return {task: self.towers[task](task_h[task], pp_prior) for task in TASK_NAMES}
 
 
 def build_mtl_model(model_name: str, meta: dict[str, Any], train_cfg: dict[str, Any]) -> BaseMTLModel:
-    """模型工厂: 支持 shared_bottom / mmoe / ple 与 mean_pool / din / hstu 任意正交组合。"""
     name = model_name.lower()
     if name == "shared_bottom":
         return SharedBottomMTL(meta, train_cfg)

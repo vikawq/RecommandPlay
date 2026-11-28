@@ -56,9 +56,12 @@ train:
   grad_clip: 5.0
   use_bf16: true                # RTX 4080 原生 BF16；V100 会自动降级 FP16 + GradScaler
 
-  # Day 2 业务针对性增强 (抗冷启 + 图文卡片隔离 + 曝光去偏)
+  # Day 2 / Plan A 业务针对性增强 (抗冷启 + 图文卡片隔离 + SIM 长期检索 + PEPNet 场景门控)
   video_id_dropout: 0.15        # 15% 概率置 <OOV>，拯救 77.1% 冷启新视频
   mask_zero_duration: true      # 屏蔽 8.01% duration<=0 图文/直播卡片对 watch_time Loss 的污染
+  use_sim: true                 # 启用 SIM 跨万条历史同 Tag 检索 (ESU)
+  sim_seq_len: 32               # 检索最近 32 条同 Tag 历史交互
+  use_pepnet: true              # 启用 PEPNet (EPNet 场景门控 + PPNet 任务塔门控)
   debias_mode: "none"           # 可选: "none" / "ips" / "pop_drop"
   ips_gamma: 0.25
 

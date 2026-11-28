@@ -222,6 +222,9 @@ def main() -> None:
     parser.add_argument("--ips_gamma", type=float, default=None, help="IPS 逆倾向指数 gamma (推荐 0.2~0.35)")
     parser.add_argument("--eval_every_fraction", type=float, default=None, help="每多少个 Epoch 验证一次 (如 0.25 / 0.5)")
     parser.add_argument("--mask_zero_duration", type=str, default=None, help="true / false")
+    parser.add_argument("--use_sim", type=str, default=None, help="true / false (是否启用 SIM 跨万条同Tag历史检索)")
+    parser.add_argument("--sim_seq_len", type=int, default=None, help="SIM 检索历史长度 (默认 32)")
+    parser.add_argument("--use_pepnet", type=str, default=None, help="true / false (是否启用 PEPNet 场景与个性化门控)")
     parser.add_argument("--run_name", type=str, default=None, help="自定义实验后缀名")
     args = parser.parse_args()
 
@@ -238,14 +241,19 @@ def main() -> None:
         "debias_mode": args.debias_mode,
         "ips_gamma": args.ips_gamma,
         "eval_every_fraction": args.eval_every_fraction,
+        "sim_seq_len": args.sim_seq_len,
     }
     for k, v in overrides.items():
         if v is not None:
             train_cfg[k] = v
     if args.mask_zero_duration is not None:
         train_cfg["mask_zero_duration"] = args.mask_zero_duration.lower() == "true"
+    if args.use_sim is not None:
+        train_cfg["use_sim"] = args.use_sim.lower() == "true"
+    if args.use_pepnet is not None:
+        train_cfg["use_pepnet"] = args.use_pepnet.lower() == "true"
 
-    # 兼容旧版配置缺失 Day 2 字段
+    # 兼容旧版配置缺失 Day 2 / Plan A 字段
     train_cfg.setdefault("seq_encoder", "mean_pool")
     train_cfg.setdefault("seq_token_dim", 64)
     train_cfg.setdefault("video_id_dropout", 0.0)
@@ -253,6 +261,9 @@ def main() -> None:
     train_cfg.setdefault("debias_mode", "none")
     train_cfg.setdefault("ips_gamma", 0.25)
     train_cfg.setdefault("eval_every_fraction", 0.5)
+    train_cfg.setdefault("use_sim", False)
+    train_cfg.setdefault("sim_seq_len", 32)
+    train_cfg.setdefault("use_pepnet", False)
 
     seed_everything(int(train_cfg["seed"]))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -288,20 +299,26 @@ def main() -> None:
     seq_len = int(train_cfg["seq_len"])
     wt_target = str(train_cfg["watch_time_target"])
     vid_drop = float(train_cfg["video_id_dropout"])
+    use_sim = bool(train_cfg["use_sim"])
+    sim_seq_len = int(train_cfg["sim_seq_len"])
+    use_pepnet = bool(train_cfg["use_pepnet"])
 
     with Timer("加载 Train / Val / Test_Standard / Test_Random 数据集到内存", logger):
         ds_train = KuaiRandMTLDataset(
             processed_dir / "train.parquet", seq_store_dir, meta, seq_len, wt_target,
-            is_train=True, video_id_dropout=vid_drop,
+            is_train=True, video_id_dropout=vid_drop, use_sim=use_sim, sim_seq_len=sim_seq_len,
         )
         ds_val = KuaiRandMTLDataset(
-            processed_dir / "val.parquet", seq_store_dir, meta, seq_len, wt_target, is_train=False
+            processed_dir / "val.parquet", seq_store_dir, meta, seq_len, wt_target,
+            is_train=False, use_sim=use_sim, sim_seq_len=sim_seq_len,
         )
         ds_test_std = KuaiRandMTLDataset(
-            processed_dir / "test_standard.parquet", seq_store_dir, meta, seq_len, wt_target, is_train=False
+            processed_dir / "test_standard.parquet", seq_store_dir, meta, seq_len, wt_target,
+            is_train=False, use_sim=use_sim, sim_seq_len=sim_seq_len,
         )
         ds_test_rnd = KuaiRandMTLDataset(
-            processed_dir / "test_random.parquet", seq_store_dir, meta, seq_len, wt_target, is_train=False
+            processed_dir / "test_random.parquet", seq_store_dir, meta, seq_len, wt_target,
+            is_train=False, use_sim=use_sim, sim_seq_len=sim_seq_len,
         )
 
     loader_kwargs = {
@@ -369,6 +386,10 @@ def main() -> None:
     ]
     if vid_drop > 0:
         tag_parts.append(f"vdrop{int(round(vid_drop * 100))}")
+    if use_sim:
+        tag_parts.append(f"sim{sim_seq_len}")
+    if use_pepnet:
+        tag_parts.append("pepnet")
     if debias_mode != "none":
         tag_parts.append(debias_mode)
     if args.run_name:
